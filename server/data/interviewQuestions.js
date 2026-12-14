@@ -98,13 +98,18 @@ const interviewQuestions = [
 ];
 
 function getRandomQuestions(roleName, count = 4) {
-  const roleItem =
-    interviewQuestions.find(
-      (item) => item.role.toLowerCase() === (roleName || "").toLowerCase()
-    ) || interviewQuestions[0];
+  const roleItem = interviewQuestions.find(
+    (item) => item.role.toLowerCase() === String(roleName || "").trim().toLowerCase()
+  );
+  if (!roleItem || !Number.isInteger(count) || count < 1 || count > roleItem.questions.length) return [];
 
-  const shuffled = [...roleItem.questions].sort(() => 0.5 - Math.random());
-  return shuffled.slice(0, Math.min(count, shuffled.length));
+  // Fisher-Yates shuffle avoids the bias of sort(() => Math.random() - 0.5).
+  const shuffled = [...roleItem.questions];
+  for (let index = shuffled.length - 1; index > 0; index -= 1) {
+    const randomIndex = Math.floor(Math.random() * (index + 1));
+    [shuffled[index], shuffled[randomIndex]] = [shuffled[randomIndex], shuffled[index]];
+  }
+  return shuffled.slice(0, count);
 }
 
 module.exports = {

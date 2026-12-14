@@ -1,3 +1,4 @@
+import { API_BASE_URL } from "../config/api";
 import React, { useState, useEffect } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
 import axios from 'axios';
@@ -14,10 +15,9 @@ import Sidebar from '../components/Sidebar';
 
 const ProfilePage = () => {
   const navigate = useNavigate();
-  const userName = localStorage.getItem('userName') || 'John Doe';
-  const userEmail = localStorage.getItem('userEmail') || 'john.doe@email.com';
+  const userName = localStorage.getItem('userName') || 'Candidate';
+  const userEmail = localStorage.getItem('userEmail') || '';
   const token = localStorage.getItem('token');
-  const API_BASE_URL = 'http://localhost:5000/api';
 
   const [activeTab, setActiveTab] = useState('Overview');
   const [history, setHistory] = useState([]);
@@ -33,16 +33,7 @@ const ProfilePage = () => {
         setHistory(response.data);
       } catch (err) {
         console.error('Failed to load history', err);
-        // Fallback mock history
-        const d1 = new Date(); d1.setDate(d1.getDate() - 5);
-        const d2 = new Date(); d2.setDate(d2.getDate() - 3);
-        const d3 = new Date(); d3.setDate(d3.getDate() - 1);
-        
-        setHistory([
-          { _id: 'mock_s1', role: 'System Design Interview', score: 82, createdAt: d1 },
-          { _id: 'mock_s2', role: 'Backend Developer Mock', score: 75, createdAt: d2 },
-          { _id: 'mock_s3', role: 'DP & Algorithms', score: 70, createdAt: d3 }
-        ]);
+        setHistory([]);
       } finally {
         setLoading(false);
       }
@@ -74,11 +65,17 @@ const ProfilePage = () => {
     );
   }
 
-  const handleEditProfile = () => {
+  const handleEditProfile = async () => {
     const newName = prompt('Enter your name:', userName);
-    if (newName) {
-      localStorage.setItem('userName', newName);
+    if (!newName || newName.trim().length < 2 || newName.trim().length > 80) return;
+    try {
+      await axios.patch(`${API_BASE_URL}/users/me/settings`, { name: newName.trim() }, {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      localStorage.setItem('userName', newName.trim());
       window.location.reload();
+    } catch (err) {
+      window.alert(err.response?.data?.message || 'Could not update your profile. Please try again.');
     }
   };
 

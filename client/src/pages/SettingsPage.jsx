@@ -1,3 +1,4 @@
+import { API_BASE_URL } from "../config/api";
 import React, { useState, useEffect } from 'react';
 import { useSearchParams, useNavigate } from 'react-router-dom';
 import axios from 'axios';
@@ -11,7 +12,6 @@ import UnsavedChangesBar from '../components/settings/UnsavedChangesBar';
 import Toast from '../components/settings/Toast';
 import DeleteModal from '../components/settings/DeleteModal';
 
-const API_BASE_URL = 'http://localhost:5000/api';
 const TARGET_ROLES = ['Frontend', 'Backend', 'Full Stack', 'System Design'];
 
 const SettingsPage = () => {

@@ -1,3 +1,4 @@
+import { API_BASE_URL } from "../config/api";
 import React, { useState, useEffect } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
 import axios from 'axios';
@@ -6,7 +7,6 @@ import Sidebar from '../components/Sidebar';
 const HistoryPage = () => {
   const navigate = useNavigate();
   const token = localStorage.getItem('token');
-  const API_BASE_URL = 'http://localhost:5000/api';
 
   const [history, setHistory] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -42,27 +42,8 @@ const HistoryPage = () => {
         console.warn('Backend history fetch note:', err.message);
       }
 
-      // 2. Fetch and merge from user-scoped LocalStorage
-      const userEmail = (localStorage.getItem('userEmail') || '').toLowerCase().trim();
-      const storageKey = userEmail ? `portal_history_${userEmail}` : null;
-      if (storageKey) {
-        try {
-          const localHistory = JSON.parse(localStorage.getItem(storageKey) || '[]');
-          if (Array.isArray(localHistory)) {
-            localHistory.forEach((item) => {
-              if (item._id && !seenIds.has(item._id)) {
-                seenIds.add(item._id);
-                combined.push(item);
-              }
-            });
-          }
-        } catch (storageErr) {
-          console.warn('LocalStorage history fetch note:', storageErr);
-        }
-      }
-      // Clean up legacy shared key so previous accounts never leak data
+      // Server history is authoritative; never merge client-editable scores into reports.
       localStorage.removeItem('portal_history');
-
       const enriched = combined
         .filter((item) => {
           const isCompleted = item.status === 'Completed' || item.status === 'completed' || (item.summary && item.summary !== 'Session started.');

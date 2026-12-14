@@ -1,3 +1,4 @@
+import { API_BASE_URL } from "../config/api";
 import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import axios from 'axios';
@@ -8,9 +9,9 @@ const InterviewSelectionPage = () => {
   const [userPreferences, setUserPreferences] = useState(null);
   const [loading, setLoading] = useState(true);
   const [startingRole, setStartingRole] = useState(null);
+  const [error, setError] = useState('');
   const navigate = useNavigate();
 
-  const API_BASE_URL = 'http://localhost:5000/api';
   const token = localStorage.getItem('token');
 
   useEffect(() => {
@@ -43,11 +44,8 @@ const InterviewSelectionPage = () => {
         setInterviews(loaded);
       } catch (err) {
         console.error('Failed to load interviews', err);
-        setInterviews([
-          { role: 'Frontend Developer', difficulty: 'Mid Level', questionCount: 4, timeLimitMin: 30 },
-          { role: 'Backend Developer', difficulty: 'Mid Level', questionCount: 4, timeLimitMin: 30 },
-          { role: 'System Design Interview', difficulty: 'Mid Level', questionCount: 4, timeLimitMin: 30 }
-        ]);
+        setError(err.response?.data?.message || 'Could not load interview templates. Check your connection and try again.');
+        setInterviews([]);
       } finally {
         setLoading(false);
       }
@@ -58,6 +56,7 @@ const InterviewSelectionPage = () => {
 
   const handleStartInterview = async (role) => {
     setStartingRole(role);
+    setError('');
 
     const questionCount = userPreferences?.interview?.questionCount || 4;
     const timeLimitMin = userPreferences?.interview?.timeLimitMin || 30;
@@ -73,8 +72,7 @@ const InterviewSelectionPage = () => {
       navigate(`/interview/${sessionId}`);
     } catch (err) {
       console.error('Failed to create session', err);
-      const mockSessionId = 'mock_session_' + Date.now();
-      navigate(`/interview/${mockSessionId}?role=${encodeURIComponent(role)}`);
+      setError(err.response?.data?.message || 'Could not start the interview. Please try again.');
     } finally {
       setStartingRole(null);
     }
@@ -103,6 +101,7 @@ const InterviewSelectionPage = () => {
           )}
         </header>
 
+        {error && <div className="error-banner" role="alert">{error}</div>}
         {loading ? (
           <div className="loading-wrapper">
             <div className="spinner"></div>

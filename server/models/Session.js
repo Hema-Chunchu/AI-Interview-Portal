@@ -12,6 +12,12 @@ const sessionSchema = new mongoose.Schema({
         required: true
     },
 
+    timeLimitMin: {
+        type: Number,
+        enum: [15, 30, 45],
+        default: 30
+    },
+
     score: {
         type: Number,
         default: 0
@@ -33,5 +39,7 @@ const sessionSchema = new mongoose.Schema({
         default: Date.now
     }
 });
+
+sessionSchema.index({ userId: 1, createdAt: -1 });
 
 module.exports = mongoose.model("Session", sessionSchema);

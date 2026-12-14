@@ -7,6 +7,11 @@ const questionSchema = new mongoose.Schema({
         required: true
     },
 
+    order: {
+        type: Number,
+        default: 0
+    },
+
     text: {
         type: String,
         required: true
@@ -32,5 +37,7 @@ const questionSchema = new mongoose.Schema({
         default: ""
     }
 });
+
+questionSchema.index({ sessionId: 1, order: 1 });
 
 module.exports = mongoose.model("Question", questionSchema);

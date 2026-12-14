@@ -1,476 +1,244 @@
-const dns = require("dns");
-try {
-    dns.setServers(["8.8.8.8", "1.1.1.1"]);
-} catch (e) {
-    // Ignored if custom DNS cannot be set
-}
+const fs = require("fs");
+const path = require("path");
+const dotenv = require("dotenv");
+
+const serverEnvPath = path.resolve(__dirname, ".env");
+const rootEnvPath = path.resolve(__dirname, "..", ".env");
+dotenv.config({ path: fs.existsSync(serverEnvPath) ? serverEnvPath : rootEnvPath });
 
 const express = require("express");
-const dotenv = require("dotenv");
 const cors = require("cors");
-const jwt = require("jsonwebtoken");
 const mongoose = require("mongoose");
+
 const connectDB = require("./config/db");
 const authRoutes = require("./routes/authRoutes");
 const userRoutes = require("./routes/userRoutes");
 const authMiddleware = require("./middleware/authMiddleware");
-
 const Session = require("./models/Session");
 const Question = require("./models/Question");
-const User = require("./models/User");
-
 const { interviewQuestions, getRandomQuestions } = require("./data/interviewQuestions");
 const { evaluateAnswer, generateSessionSummary } = require("./services/aiService");
 
-dotenv.config();
 
 const app = express();
+app.disable("x-powered-by");
 
-// In-memory session store for ultra-fast access and offline resilience
-const sessionsStore = new Map();
+const allowedOrigins = (process.env.CLIENT_ORIGIN || "http://localhost:5173,http://localhost:4173")
+  .split(",").map((origin) => origin.trim()).filter(Boolean);
 
-// Middleware
-app.use(express.json());
-app.use(cors());
+app.use((req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Referrer-Policy", "no-referrer");
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Permissions-Policy", "camera=(), geolocation=(), microphone=(self)");
+  next();
+});
+app.use(cors({
+  origin(origin, callback) {
+    if (!origin || allowedOrigins.includes(origin)) return callback(null, true);
+    return callback(new Error("Origin is not allowed by CORS"));
+  },
+  methods: ["GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"],
+  allowedHeaders: ["Content-Type", "Authorization"],
+  credentials: false
+}));
+app.use(express.json({ limit: "32kb" }));
+app.use((req, _res, next) => { req.body = req.body || {}; next(); });
 
-// Routes
+// Small process-local limiter for authentication endpoints. Use a shared store at scale.
+const authAttempts = new Map();
+app.use("/api/auth", (req, res, next) => {
+  if (!["POST"].includes(req.method)) return next();
+  const key = req.ip || req.socket.remoteAddress || "unknown";
+  const now = Date.now();
+  if (authAttempts.size > 5000) {
+    for (const [ip, attempt] of authAttempts.entries()) {
+      if (now - attempt.startedAt > 15 * 60 * 1000) authAttempts.delete(ip);
+    }
+  }
+  const current = authAttempts.get(key);
+  if (!current || now - current.startedAt > 15 * 60 * 1000) {
+    authAttempts.set(key, { startedAt: now, count: 1 });
+    return next();
+  }
+  current.count += 1;
+  if (current.count > 20) {
+    res.setHeader("Retry-After", "900");
+    return res.status(429).json({ message: "Too many authentication attempts. Please try again later." });
+  }
+  return next();
+});
+
 app.use("/api/auth", authRoutes);
 app.use("/api/users", userRoutes);
-app.use("/api", authRoutes);
+app.get("/", (_req, res) => res.json({ service: "AI Interview Portal API", status: "ok" }));
+app.get("/api/health", (_req, res) => res.status(200).json({
+  status: "ok",
+  database: mongoose.connection.readyState === 1 ? "connected" : "disconnected"
+}));
 
-// Connect to MongoDB
-connectDB();
-
-app.get("/", (req, res) => {
-    res.send("AI Mock Interview Backend is running!");
-});
-
-// Helper: Extract userId from Bearer token if present
-const getUserIdFromHeader = (req) => {
-    try {
-        const authHeader = req.headers.authorization;
-        if (authHeader && authHeader.startsWith("Bearer ")) {
-            const token = authHeader.split(" ")[1];
-            const decoded = jwt.verify(token, process.env.JWT_SECRET || "ai_interview_portal_secret_key_2026");
-            return decoded.id;
-        }
-    } catch (e) {
-        // Token invalid or unverified, continue as guest
-    }
-    return null;
+const requireDatabase = (req, res, next) => {
+  if (mongoose.connection.readyState !== 1) {
+    return res.status(503).json({ message: "Database is unavailable. Please try again shortly." });
+  }
+  return next();
 };
+const isValidId = (value) => mongoose.Types.ObjectId.isValid(value);
 
-// GET /api/interviews - Return all interview tracks from dataset
-app.get("/api/interviews", (req, res) => {
-    res.json(
-        interviewQuestions.map((track) => ({
-            role: track.role,
-            difficulty: track.difficulty,
-            questionCount: track.questionCount || 4
-        }))
-    );
+app.get("/api/interviews", authMiddleware, (_req, res) => {
+  res.json(interviewQuestions.map((track) => ({
+    role: track.role,
+    difficulty: track.difficulty,
+    questionCount: track.questionCount || 4
+  })));
 });
 
-// POST /api/sessions - Start session & pick random questions dynamically
-app.post("/api/sessions", async (req, res) => {
-    const { role, questionCount } = req.body;
-    const targetRole = role || "Technical Interview";
-    const count = parseInt(questionCount, 10) || 4;
+app.post("/api/sessions", authMiddleware, requireDatabase, async (req, res, next) => {
+  try {
+    const role = typeof req.body.role === "string" ? req.body.role.trim() : "";
+    const questionCount = Number(req.body.questionCount || 4);
+    const timeLimitMin = Number(req.body.timeLimitMin || 30);
+    if (!role || role.length > 80) return res.status(400).json({ message: "Please select a valid interview role." });
+    if (![3, 4, 6].includes(questionCount)) return res.status(400).json({ message: "Question count must be 3, 4, or 6." });
+    if (![15, 30, 45].includes(timeLimitMin)) return res.status(400).json({ message: "Time limit must be 15, 30, or 45 minutes." });
 
-    const isConnected = mongoose.connection.readyState === 1;
-    let userId = getUserIdFromHeader(req);
-
-    let sessionObjId = new mongoose.Types.ObjectId();
-    const sessionId = sessionObjId.toString();
-
-    const selectedQuestionTexts = getRandomQuestions(targetRole, count);
-    const questionsList = [];
-
-    // Create session in MongoDB if connected
-    if (isConnected) {
-        try {
-            if (!userId) {
-                let defaultUser = await User.findOne();
-                if (!defaultUser) {
-                    defaultUser = await User.create({
-                        name: "Candidate",
-                        email: "candidate@interview.local",
-                        password: "guest_password_hash"
-                    });
-                }
-                userId = defaultUser._id;
-            }
-
-            const dbSession = await Session.create({
-                _id: sessionObjId,
-                userId,
-                role: targetRole,
-                score: 0,
-                summary: "Session started.",
-                status: "in-progress",
-                createdAt: new Date()
-            });
-
-            // Insert questions in MongoDB
-            for (const qText of selectedQuestionTexts) {
-                const dbQ = await Question.create({
-                    sessionId: dbSession._id,
-                    text: qText,
-                    transcript: "",
-                    feedback: "",
-                    score: 0,
-                    recordingUrl: ""
-                });
-
-                questionsList.push({
-                    _id: dbQ._id.toString(),
-                    sessionId,
-                    text: qText,
-                    transcript: "",
-                    feedback: "",
-                    score: 0,
-                    recordingUrl: ""
-                });
-            }
-        } catch (dbErr) {
-            console.warn("Failed to create session in MongoDB, falling back to memory:", dbErr.message);
-        }
+    const selected = getRandomQuestions(role, questionCount);
+    if (!Array.isArray(selected) || selected.length !== questionCount) {
+      return res.status(503).json({ message: "Questions are not available for this interview role yet." });
     }
 
-    // In-memory fallback if MongoDB was not connected or write failed
-    if (questionsList.length === 0) {
-        selectedQuestionTexts.forEach((text, idx) => {
-            questionsList.push({
-                _id: `q_${Date.now()}_${idx}`,
-                sessionId,
-                text,
-                transcript: "",
-                feedback: "",
-                score: 0,
-                recordingUrl: ""
-            });
-        });
-    }
-
-    const sessionData = {
-        session: {
-            _id: sessionId,
-            userId: userId ? userId.toString() : null,
-            role: targetRole,
-            score: 0,
-            summary: "Session started.",
-            status: "in-progress",
-            createdAt: new Date()
-        },
-        questions: questionsList
-    };
-
-    sessionsStore.set(sessionId, sessionData);
-
-    console.log(`[Session Created] ID: ${sessionId} | Role: "${targetRole}" | Questions: ${questionsList.length}`);
-    res.status(201).json({ sessionId, questions: questionsList });
-});
-
-// GET /api/session/:id - Get session details and its questions
-app.get("/api/session/:id", async (req, res) => {
-    const sId = req.params.id;
-
-    // 1. Check in-memory store
-    const sessionData = sessionsStore.get(sId);
-    if (sessionData) {
-        return res.json(sessionData);
-    }
-
-    // 2. Check MongoDB if connected
-    if (mongoose.connection.readyState === 1 && mongoose.Types.ObjectId.isValid(sId)) {
-        try {
-            const dbSession = await Session.findById(sId);
-            if (dbSession) {
-                const dbQuestions = await Question.find({ sessionId: sId });
-                const loaded = {
-                    session: {
-                        _id: dbSession._id.toString(),
-                        role: dbSession.role,
-                        score: dbSession.score,
-                        summary: dbSession.summary,
-                        status: dbSession.status || (dbSession.summary && dbSession.summary !== "Session started." ? "completed" : "in-progress"),
-                        createdAt: dbSession.createdAt
-                    },
-                    questions: dbQuestions.map(q => ({
-                        _id: q._id.toString(),
-                        sessionId: sId,
-                        text: q.text,
-                        transcript: q.transcript || "",
-                        feedback: q.feedback || "",
-                        score: q.score || 0,
-                        recordingUrl: q.recordingUrl || ""
-                    }))
-                };
-                sessionsStore.set(sId, loaded);
-                return res.json(loaded);
-            }
-        } catch (dbErr) {
-            console.warn("Error querying session from MongoDB:", dbErr.message);
-        }
-    }
-
-    // 3. Fallback dynamically generated session if id is unknown
-    const fallbackRole = req.query.role || "Technical Interview";
-    const randomQuestions = getRandomQuestions(fallbackRole, 4).map((text, idx) => ({
-        _id: `q_${Date.now()}_${idx}`,
-        sessionId: sId,
+    const session = await Session.create({
+      userId: req.userId,
+      role,
+      timeLimitMin,
+      score: 0,
+      summary: "Session started.",
+      status: "in-progress"
+    });
+    try {
+      const questions = await Question.insertMany(selected.map((text, index) => ({
+        sessionId: session._id,
+        order: index,
         text,
         transcript: "",
         feedback: "",
-        score: 0,
-        recordingUrl: ""
-    }));
-
-    const fallbackSession = {
-        _id: sId,
-        role: fallbackRole,
-        score: 75,
-        summary: "Practice session scorecard.",
-        createdAt: new Date()
-    };
-
-    const newFallback = {
-        session: fallbackSession,
-        questions: randomQuestions
-    };
-
-    sessionsStore.set(sId, newFallback);
-
-    res.json(newFallback);
+        score: 0
+      })));
+      return res.status(201).json({
+        sessionId: session._id.toString(),
+        questions: questions.map((q) => ({
+          _id: q._id.toString(), sessionId: session._id.toString(), text: q.text,
+          transcript: "", feedback: "", score: 0, recordingUrl: ""
+        }))
+      });
+    } catch (error) {
+      await Session.findOneAndDelete({ _id: session._id, userId: req.userId });
+      throw error;
+    }
+  } catch (error) { return next(error); }
 });
 
-// POST /api/answers - Record candidate's answer
-app.post("/api/answers", async (req, res) => {
-    const { questionId, transcript, recordingUrl } = req.body;
-    const cleanTranscript = (transcript || "").trim();
-
-    // 1. Update in-memory
-    let found = false;
-    for (const [_, data] of sessionsStore.entries()) {
-        const q = data.questions.find((item) => item._id === questionId);
-        if (q) {
-            q.transcript = cleanTranscript;
-            if (recordingUrl) q.recordingUrl = recordingUrl;
-            found = true;
-            console.log(`[Answer Saved in Memory] Q ID: ${questionId} -> "${cleanTranscript.slice(0, 50)}..."`);
-            break;
-        }
-    }
-
-    // 2. Update MongoDB if valid ObjectId and connected
-    if (mongoose.connection.readyState === 1 && mongoose.Types.ObjectId.isValid(questionId)) {
-        try {
-            await Question.findByIdAndUpdate(questionId, {
-                transcript: cleanTranscript,
-                ...(recordingUrl ? { recordingUrl } : {})
-            });
-            console.log(`[Answer Saved in MongoDB] Q ID: ${questionId}`);
-        } catch (dbErr) {
-            console.warn("Failed to update question in MongoDB:", dbErr.message);
-        }
-    }
-
-    res.json({
-        success: true,
-        message: "Answer recorded successfully"
+app.get("/api/session/:id", authMiddleware, requireDatabase, async (req, res, next) => {
+  try {
+    if (!isValidId(req.params.id)) return res.status(400).json({ message: "Invalid session ID." });
+    const session = await Session.findOne({ _id: req.params.id, userId: req.userId }).lean();
+    if (!session) return res.status(404).json({ message: "Interview session not found." });
+    const questions = await Question.find({ sessionId: session._id }).sort({ order: 1, _id: 1 }).lean();
+    return res.json({
+      session: { ...session, _id: session._id.toString() },
+      questions: questions.map((q) => ({
+        _id: q._id.toString(), sessionId: session._id.toString(), text: q.text,
+        transcript: q.transcript || "", feedback: q.feedback || "", score: q.score || 0,
+        recordingUrl: q.recordingUrl || ""
+      }))
     });
+  } catch (error) { return next(error); }
 });
 
-// POST /api/finish - Complete session with Gemini AI evaluation
-app.post("/api/finish", async (req, res) => {
+app.post("/api/answers", authMiddleware, requireDatabase, async (req, res, next) => {
+  try {
+    const { questionId, transcript } = req.body;
+    if (!isValidId(questionId) || typeof transcript !== "string" || transcript.length > 12000) {
+      return res.status(400).json({ message: "A valid question ID and answer (up to 12,000 characters) are required." });
+    }
+    const question = await Question.findById(questionId).select("sessionId");
+    if (!question) return res.status(404).json({ message: "Question not found." });
+    const session = await Session.findOne({ _id: question.sessionId, userId: req.userId }).select("_id");
+    if (!session) return res.status(404).json({ message: "Question not found for this account." });
+    await Question.updateOne({ _id: questionId, sessionId: session._id }, { $set: { transcript: transcript.trim() } });
+    return res.json({ success: true, message: "Answer saved." });
+  } catch (error) { return next(error); }
+});
+
+app.post("/api/finish", authMiddleware, requireDatabase, async (req, res, next) => {
+  try {
     const { sessionId, answers } = req.body;
-    let sessionData = sessionsStore.get(sessionId);
-
-    // If not in memory, try loading from MongoDB
-    if (!sessionData && mongoose.connection.readyState === 1 && mongoose.Types.ObjectId.isValid(sessionId)) {
-        try {
-            const dbSession = await Session.findById(sessionId);
-            if (dbSession) {
-                const dbQuestions = await Question.find({ sessionId });
-                sessionData = {
-                    session: {
-                        _id: dbSession._id.toString(),
-                        role: dbSession.role,
-                        score: dbSession.score,
-                        summary: dbSession.summary,
-                        createdAt: dbSession.createdAt
-                    },
-                    questions: dbQuestions.map(q => ({
-                        _id: q._id.toString(),
-                        sessionId,
-                        text: q.text,
-                        transcript: q.transcript || "",
-                        feedback: q.feedback || "",
-                        score: q.score || 0,
-                        recordingUrl: q.recordingUrl || ""
-                    }))
-                };
-                sessionsStore.set(sessionId, sessionData);
-            }
-        } catch (dbErr) {
-            console.warn("Error loading session for finish:", dbErr.message);
-        }
+    if (!isValidId(sessionId)) return res.status(400).json({ message: "Invalid session ID." });
+    const session = await Session.findOne({ _id: sessionId, userId: req.userId });
+    if (!session) return res.status(404).json({ message: "Interview session not found." });
+    if (session.status === "completed") {
+      return res.json({ success: true, sessionId, score: session.score, message: "Interview was already evaluated." });
     }
+    const questions = await Question.find({ sessionId: session._id }).sort({ order: 1, _id: 1 });
+    if (!questions.length) return res.status(409).json({ message: "This session has no questions to evaluate." });
+    if (answers !== undefined && !Array.isArray(answers)) return res.status(400).json({ message: "Answers must be an array." });
 
-    // Sync any pending answers sent with the finish payload
-    if (answers && Array.isArray(answers) && sessionData) {
-        for (const ans of answers) {
-            const q = sessionData.questions.find(item => item._id === ans.questionId);
-            if (q) {
-                if (ans.transcript !== undefined) q.transcript = ans.transcript.trim();
-                if (ans.recordingUrl) q.recordingUrl = ans.recordingUrl;
-            }
-        }
+    const submitted = new Map((answers || []).filter((a) => a && isValidId(a.questionId) && typeof a.transcript === "string")
+      .map((a) => [String(a.questionId), a.transcript.slice(0, 12000).trim()]));
+    for (const question of questions) {
+      if (submitted.has(question._id.toString())) question.transcript = submitted.get(question._id.toString());
+      const result = await evaluateAnswer(question.text, question.transcript || "");
+      question.score = Number.isFinite(result.score) ? Math.max(0, Math.min(100, Math.round(result.score))) : 0;
+      question.feedback = String(result.feedback || "No feedback was generated.").slice(0, 2000);
+      await question.save();
     }
-
-    if (sessionData && sessionData.questions.length > 0) {
-        console.log(`[Evaluating Interview] Session ${sessionId} with ${sessionData.questions.length} questions...`);
-
-        // Evaluate each question using Gemini API
-        for (const q of sessionData.questions) {
-            const evalResult = await evaluateAnswer(q.text, q.transcript);
-            q.score = evalResult.score;
-            q.feedback = evalResult.feedback;
-
-            // Update in MongoDB
-            if (mongoose.connection.readyState === 1 && mongoose.Types.ObjectId.isValid(q._id)) {
-                try {
-                    await Question.findByIdAndUpdate(q._id, {
-                        score: q.score,
-                        feedback: q.feedback,
-                        transcript: q.transcript
-                    });
-                } catch (dbErr) {
-                    console.warn(`Failed to update question ${q._id} in MongoDB:`, dbErr.message);
-                }
-            }
-        }
-
-        // Calculate overall average score
-        const totalScore = sessionData.questions.reduce((sum, curr) => sum + (curr.score || 0), 0);
-        const avgScore = Math.round(totalScore / sessionData.questions.length);
-
-        sessionData.session.score = avgScore;
-        sessionData.session.status = "completed";
-
-        // Generate executive summary via Gemini
-        sessionData.session.summary = await generateSessionSummary(
-            sessionData.session.role,
-            avgScore,
-            sessionData.questions
-        );
-
-        // Update session in MongoDB
-        if (mongoose.connection.readyState === 1 && mongoose.Types.ObjectId.isValid(sessionId)) {
-            try {
-                await Session.findByIdAndUpdate(sessionId, {
-                    score: avgScore,
-                    summary: sessionData.session.summary,
-                    status: "completed"
-                });
-                console.log(`[Session Finished & Saved in MongoDB] Score: ${avgScore}%`);
-            } catch (dbErr) {
-                console.warn("Failed to update session in MongoDB:", dbErr.message);
-            }
-        }
-    }
-
-    res.json({
-        success: true,
-        message: "Session evaluated with AI successfully",
-        sessionId,
-        score: sessionData?.session?.score || 0
-    });
+    const score = Math.round(questions.reduce((sum, q) => sum + q.score, 0) / questions.length);
+    const summary = await generateSessionSummary(session.role, score, questions);
+    session.score = score;
+    session.summary = String(summary || "Interview evaluation completed.").slice(0, 4000);
+    session.status = "completed";
+    await session.save();
+    return res.json({ success: true, sessionId, score, summary: session.summary });
+  } catch (error) { return next(error); }
 });
 
-// GET /api/history - Return candidate session history strictly for logged-in user
-app.get("/api/history", async (req, res) => {
-    const historyMap = new Map();
-    const userId = getUserIdFromHeader(req);
-
-    if (!userId) {
-        // If unauthenticated or token is missing, return empty history list
-        return res.json([]);
-    }
-
-    // 1. Load from MongoDB strictly for this userId
-    if (mongoose.connection.readyState === 1 && mongoose.Types.ObjectId.isValid(userId)) {
-        try {
-            const dbSessions = await Session.find({ userId }).sort({ createdAt: -1 }).limit(40);
-            for (const s of dbSessions) {
-                const sId = s._id.toString();
-                const qCount = await Question.countDocuments({ sessionId: s._id });
-                const isCompleted = s.status === "completed" || (s.summary && s.summary !== "Session started.");
-
-                // If not completed and summary is just "Session started.", check if any question was answered
-                if (!isCompleted && s.summary === "Session started.") {
-                    const answeredCount = await Question.countDocuments({ sessionId: s._id, transcript: { $ne: "" } });
-                    if (answeredCount === 0) {
-                        // Skip empty abandoned draft
-                        continue;
-                    }
-                }
-
-                historyMap.set(sId, {
-                    _id: sId,
-                    userId: s.userId ? s.userId.toString() : null,
-                    role: s.role,
-                    score: typeof s.score === "number" ? s.score : 0,
-                    status: isCompleted ? "Completed" : "In Progress",
-                    summary: s.summary,
-                    questionsCount: qCount || 4,
-                    createdAt: s.createdAt
-                });
-            }
-        } catch (dbErr) {
-            console.warn("Failed to fetch history from MongoDB:", dbErr.message);
-        }
-    }
-
-    // 2. Merge with in-memory sessions strictly belonging to this userId
-    for (const [sId, data] of sessionsStore.entries()) {
-        const sessionUserId = data.session?.userId ? data.session.userId.toString() : null;
-        if (sessionUserId && sessionUserId === userId.toString() && !historyMap.has(sId)) {
-            const isCompleted = data.session.status === "completed" || (data.session.summary && data.session.summary !== "Session started.");
-            const hasAnswers = data.questions?.some(q => (q.transcript || "").trim().length > 0);
-            if (!isCompleted && !hasAnswers) {
-                continue;
-            }
-            historyMap.set(sId, {
-                _id: sId,
-                userId: sessionUserId,
-                role: data.session.role,
-                score: typeof data.session.score === "number" ? data.session.score : 0,
-                status: isCompleted ? "Completed" : "In Progress",
-                summary: data.session.summary,
-                questionsCount: data.questions?.length || 4,
-                createdAt: data.session.createdAt
-            });
-        }
-    }
-
-    const historyList = Array.from(historyMap.values()).sort(
-        (a, b) => new Date(b.createdAt) - new Date(a.createdAt)
-    );
-
-    res.json(historyList);
+app.get("/api/history", authMiddleware, requireDatabase, async (req, res, next) => {
+  try {
+    const sessions = await Session.find({ userId: req.userId }).sort({ createdAt: -1 }).limit(100).lean();
+    const history = await Promise.all(sessions.map(async (session) => ({
+      _id: session._id.toString(),
+      userId: session.userId.toString(),
+      role: session.role,
+      score: session.score || 0,
+      status: session.status === "completed" ? "Completed" : "In Progress",
+      summary: session.summary,
+      questionsCount: await Question.countDocuments({ sessionId: session._id }),
+      createdAt: session.createdAt
+    })));
+    return res.json(history);
+  } catch (error) { return next(error); }
 });
 
-// Protected route demo
 app.get("/api/protected", authMiddleware, (req, res) => {
-    res.json({
-        message: "You have accessed a protected route!",
-        userId: req.userId
-    });
+  res.json({ message: "You have accessed a protected route.", userId: req.userId });
 });
 
-const PORT = process.env.PORT || 5000;
+app.use("/api", (_req, res) => res.status(404).json({ message: "API endpoint not found." }));
 
-app.listen(PORT, () => {
-    console.log(`Server running on port ${PORT}`);
+app.use((error, _req, res, _next) => {
+  console.error("[API Error]", error.message);
+  if (error instanceof SyntaxError && error.status === 400 && "body" in error) return res.status(400).json({ message: "Request body contains invalid JSON." });
+  if (error.message === "Origin is not allowed by CORS") {
+    return res.status(403).json({ message: "This application origin is not allowed." });
+  }
+  if (error.name === "ValidationError") return res.status(400).json({ message: "Submitted data is invalid." });
+  if (error.name === "CastError") return res.status(400).json({ message: "Invalid resource identifier." });
+  return res.status(500).json({ message: "An unexpected server error occurred. Please try again." });
 });
+
+const PORT = Number(process.env.PORT) || 5000;
+connectDB().finally(() => {
+  app.listen(PORT, () => console.log(`API listening on port ${PORT}`));
+});
+
+module.exports = app;

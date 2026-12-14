@@ -1,3 +1,4 @@
+import { API_BASE_URL } from "../config/api";
 import React, { useState, useEffect } from 'react';
 import { useParams, useNavigate, Link } from 'react-router-dom';
 import axios from 'axios';
@@ -7,7 +8,6 @@ const ReportPage = () => {
   const { id: sessionId } = useParams();
   const navigate = useNavigate();
 
-  const API_BASE_URL = 'http://localhost:5000/api';
   const token = localStorage.getItem('token');
 
   const [session, setSession] = useState(null);
@@ -30,16 +30,7 @@ const ReportPage = () => {
           if (response.data && response.data.session) {
             loadedSession = response.data.session;
             loadedQuestions = response.data.questions || [];
-            if ((!loadedSession.score || loadedSession.score === 0) && loadedSession.summary && loadedSession.summary.includes('pending')) {
-              try {
-                const localHistory = JSON.parse(localStorage.getItem('portal_history') || '[]');
-                const match = localHistory.find(item => item._id === sessionId);
-                if (match && match.score > 0) {
-                  loadedSession = { ...loadedSession, score: match.score, summary: match.summary };
-                  if (match.questions && match.questions.length > 0) loadedQuestions = match.questions;
-                }
-              } catch (e) {}
-            }
+
           }
         } catch (err) {
           console.warn('Backend session fetch note:', err.message);
@@ -77,7 +68,7 @@ const ReportPage = () => {
       navigate(`/interview/${response.data.sessionId}`);
     } catch (err) {
       console.error('Failed to create new session', err);
-      navigate(`/interview/session_${Date.now()}?role=${encodeURIComponent(session.role)}`);
+      setError(err.response?.data?.message || 'Could not start a new interview. Please try again.');
     }
   };
 

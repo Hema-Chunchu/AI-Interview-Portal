@@ -2,232 +2,117 @@ const User = require("../models/User");
 const Session = require("../models/Session");
 const Question = require("../models/Question");
 const bcrypt = require("bcryptjs");
-const mongoose = require("mongoose");
 
-// Default interview and notification settings
 const DEFAULT_INTERVIEW_SETTINGS = {
-    level: "Mid Level",
-    questionCount: 4,
-    timeLimitMin: 30,
-    topics: ["React", "Node.js"],
-    voice: true,
-    instantFeedback: true,
-    saveRecordings: true
+  level: "Mid Level", questionCount: 4, timeLimitMin: 30,
+  topics: ["React", "Node.js"], voice: true, instantFeedback: true, saveRecordings: true
 };
-
 const DEFAULT_NOTIFICATION_SETTINGS = {
-    reportReady: true,
-    weeklySummary: true,
-    practiceReminders: true,
-    productUpdates: false
+  reportReady: true, weeklySummary: true, practiceReminders: true, productUpdates: false
 };
+const ALLOWED_ROLES = ["Frontend", "Backend", "Full Stack", "System Design"];
+const ALLOWED_LEVELS = ["Junior", "Mid Level", "Senior"];
+const ALLOWED_COUNTS = [3, 4, 6];
+const ALLOWED_TIMES = [15, 30, 45];
 
-// @desc    Get current user settings & profile
-// @route   GET /api/users/me/settings
-// @access  Private
 const getUserSettings = async (req, res) => {
-    try {
-        let user = null;
-        if (req.userId && mongoose.Types.ObjectId.isValid(req.userId)) {
-            user = await User.findById(req.userId).select("-password");
-        }
-
-        if (!user) {
-            return res.status(404).json({ message: "User account not found." });
-        }
-
-        // Ensure defaults if fields are unpopulated
-        const interview = {
-            ...DEFAULT_INTERVIEW_SETTINGS,
-            ...(user.interview?.toObject ? user.interview.toObject() : user.interview || {})
-        };
-
-        const notifications = {
-            ...DEFAULT_NOTIFICATION_SETTINGS,
-            ...(user.notifications?.toObject ? user.notifications.toObject() : user.notifications || {})
-        };
-
-        return res.status(200).json({
-            name: user.name || "",
-            email: user.email || "",
-            college: user.college || "",
-            targetRole: user.targetRole || "Full Stack",
-            authProvider: user.authProvider || "email",
-            interview,
-            notifications
-        });
-    } catch (error) {
-        console.error("Error in getUserSettings:", error);
-        return res.status(500).json({ message: "Server error fetching user settings." });
-    }
+  try {
+    const user = await User.findById(req.userId).select("-password");
+    if (!user) return res.status(404).json({ message: "User account not found." });
+    return res.json({
+      name: user.name || "", email: user.email || "", college: user.college || "",
+      targetRole: user.targetRole || "Full Stack", authProvider: user.authProvider || "email",
+      interview: { ...DEFAULT_INTERVIEW_SETTINGS, ...(user.interview?.toObject?.() || user.interview || {}) },
+      notifications: { ...DEFAULT_NOTIFICATION_SETTINGS, ...(user.notifications?.toObject?.() || user.notifications || {}) }
+    });
+  } catch (error) {
+    console.error("[getUserSettings]", error.message);
+    return res.status(500).json({ message: "Could not load account settings." });
+  }
 };
 
-// @desc    Update user settings (partial update)
-// @route   PATCH /api/users/me/settings
-// @access  Private
 const updateUserSettings = async (req, res) => {
-    try {
-        let user = null;
-        if (req.userId && mongoose.Types.ObjectId.isValid(req.userId)) {
-            user = await User.findById(req.userId);
-        }
-
-        if (!user) {
-            return res.status(404).json({ message: "User account not found in database." });
-        }
-
-        const { name, college, targetRole, interview, notifications } = req.body;
-
-        // Validation for targetRole
-        const ALLOWED_ROLES = ["Frontend", "Backend", "Full Stack", "System Design"];
-        if (targetRole && !ALLOWED_ROLES.includes(targetRole)) {
-            return res.status(400).json({ message: "Invalid target role selected." });
-        }
-
-        // Apply profile updates
-        if (typeof name === "string" && name.trim()) user.name = name.trim();
-        if (typeof college === "string") user.college = college.trim();
-        if (targetRole) user.targetRole = targetRole;
-
-        // Apply nested interview settings
-        if (interview) {
-            user.interview = {
-                level: interview.level || user.interview?.level || DEFAULT_INTERVIEW_SETTINGS.level,
-                questionCount: Number(interview.questionCount) || user.interview?.questionCount || DEFAULT_INTERVIEW_SETTINGS.questionCount,
-                timeLimitMin: Number(interview.timeLimitMin) || user.interview?.timeLimitMin || DEFAULT_INTERVIEW_SETTINGS.timeLimitMin,
-                topics: Array.isArray(interview.topics) ? interview.topics : (user.interview?.topics || DEFAULT_INTERVIEW_SETTINGS.topics),
-                voice: typeof interview.voice === "boolean" ? interview.voice : (user.interview?.voice ?? DEFAULT_INTERVIEW_SETTINGS.voice),
-                instantFeedback: typeof interview.instantFeedback === "boolean" ? interview.instantFeedback : (user.interview?.instantFeedback ?? DEFAULT_INTERVIEW_SETTINGS.instantFeedback),
-                saveRecordings: typeof interview.saveRecordings === "boolean" ? interview.saveRecordings : (user.interview?.saveRecordings ?? DEFAULT_INTERVIEW_SETTINGS.saveRecordings)
-            };
-        }
-
-        // Apply nested notification settings
-        if (notifications) {
-            user.notifications = {
-                reportReady: typeof notifications.reportReady === "boolean" ? notifications.reportReady : (user.notifications?.reportReady ?? DEFAULT_NOTIFICATION_SETTINGS.reportReady),
-                weeklySummary: typeof notifications.weeklySummary === "boolean" ? notifications.weeklySummary : (user.notifications?.weeklySummary ?? DEFAULT_NOTIFICATION_SETTINGS.weeklySummary),
-                practiceReminders: typeof notifications.practiceReminders === "boolean" ? notifications.practiceReminders : (user.notifications?.practiceReminders ?? DEFAULT_NOTIFICATION_SETTINGS.practiceReminders),
-                productUpdates: typeof notifications.productUpdates === "boolean" ? notifications.productUpdates : (user.notifications?.productUpdates ?? DEFAULT_NOTIFICATION_SETTINGS.productUpdates)
-            };
-        }
-
-        await user.save();
-        console.log(`✔ [SETTINGS SAVED IN MONGODB] User ID: ${user._id} | Name: "${user.name}"`);
-
-        return res.status(200).json({
-            message: "Settings updated successfully",
-            settings: {
-                name: user.name,
-                email: user.email,
-                college: user.college,
-                targetRole: user.targetRole,
-                authProvider: user.authProvider || "email",
-                interview: user.interview,
-                notifications: user.notifications
-            }
-        });
-    } catch (error) {
-        console.error("Error in updateUserSettings:", error);
-        return res.status(500).json({ message: "Server error saving settings to database." });
+  try {
+    const user = await User.findById(req.userId);
+    if (!user) return res.status(404).json({ message: "User account not found." });
+    const body = req.body || {};
+    if (body.name !== undefined) {
+      if (typeof body.name !== "string" || body.name.trim().length < 2 || body.name.trim().length > 80) return res.status(400).json({ message: "Name must contain between 2 and 80 characters." });
+      user.name = body.name.trim();
     }
+    if (body.college !== undefined) {
+      if (typeof body.college !== "string" || body.college.length > 120) return res.status(400).json({ message: "College must be 120 characters or fewer." });
+      user.college = body.college.trim();
+    }
+    if (body.targetRole !== undefined) {
+      if (!ALLOWED_ROLES.includes(body.targetRole)) return res.status(400).json({ message: "Invalid target role selected." });
+      user.targetRole = body.targetRole;
+    }
+    if (body.interview !== undefined) {
+      if (!body.interview || typeof body.interview !== "object" || Array.isArray(body.interview)) return res.status(400).json({ message: "Interview settings must be an object." });
+      const old = { ...DEFAULT_INTERVIEW_SETTINGS, ...(user.interview?.toObject?.() || user.interview || {}) };
+      const next = { ...old };
+      const input = body.interview;
+      if (input.level !== undefined) { if (!ALLOWED_LEVELS.includes(input.level)) return res.status(400).json({ message: "Invalid interview level." }); next.level = input.level; }
+      if (input.questionCount !== undefined) { if (!ALLOWED_COUNTS.includes(Number(input.questionCount))) return res.status(400).json({ message: "Question count must be 3, 4, or 6." }); next.questionCount = Number(input.questionCount); }
+      if (input.timeLimitMin !== undefined) { if (!ALLOWED_TIMES.includes(Number(input.timeLimitMin))) return res.status(400).json({ message: "Time limit must be 15, 30, or 45 minutes." }); next.timeLimitMin = Number(input.timeLimitMin); }
+      if (input.topics !== undefined) { if (!Array.isArray(input.topics) || input.topics.length > 12 || input.topics.some((t) => typeof t !== "string" || t.trim().length > 40)) return res.status(400).json({ message: "Topics must be a list of up to 12 short labels." }); next.topics = [...new Set(input.topics.map((t) => t.trim()).filter(Boolean))]; }
+      for (const key of ["voice", "instantFeedback", "saveRecordings"]) if (input[key] !== undefined) { if (typeof input[key] !== "boolean") return res.status(400).json({ message: key + " must be true or false." }); next[key] = input[key]; }
+      user.interview = next;
+    }
+    if (body.notifications !== undefined) {
+      if (!body.notifications || typeof body.notifications !== "object" || Array.isArray(body.notifications)) return res.status(400).json({ message: "Notification settings must be an object." });
+      const next = { ...DEFAULT_NOTIFICATION_SETTINGS, ...(user.notifications?.toObject?.() || user.notifications || {}) };
+      for (const key of Object.keys(DEFAULT_NOTIFICATION_SETTINGS)) if (body.notifications[key] !== undefined) {
+        if (typeof body.notifications[key] !== "boolean") return res.status(400).json({ message: key + " must be true or false." });
+        next[key] = body.notifications[key];
+      }
+      user.notifications = next;
+    }
+    await user.save();
+    return res.json({ message: "Settings updated successfully.", settings: {
+      name: user.name, email: user.email, college: user.college, targetRole: user.targetRole,
+      authProvider: user.authProvider, interview: user.interview, notifications: user.notifications
+    } });
+  } catch (error) {
+    console.error("[updateUserSettings]", error.message);
+    return res.status(500).json({ message: "Settings could not be saved. Please try again." });
+  }
 };
 
-// @desc    Update user password
-// @route   PUT /api/users/me/password
-// @access  Private
 const updatePassword = async (req, res) => {
-    try {
-        const { currentPassword, newPassword, confirmPassword } = req.body;
-
-        const user = await User.findById(req.userId);
-        if (!user) {
-            return res.status(404).json({ message: "User account not found" });
-        }
-
-        if (user.authProvider && user.authProvider !== "email") {
-            return res.status(400).json({
-                message: "Password change is not available for social login accounts."
-            });
-        }
-
-        if (!currentPassword || !newPassword || !confirmPassword) {
-            return res.status(400).json({ message: "Please fill in all password fields." });
-        }
-
-        if (newPassword.length < 8) {
-            return res.status(400).json({ message: "New password must be at least 8 characters long." });
-        }
-
-        if (newPassword !== confirmPassword) {
-            return res.status(400).json({ message: "New password and confirm password do not match." });
-        }
-
-        const isMatch = await bcrypt.compare(currentPassword, user.password);
-        if (!isMatch) {
-            return res.status(400).json({ message: "Current password is incorrect." });
-        }
-
-        const salt = await bcrypt.genSalt(10);
-        user.password = await bcrypt.hash(newPassword, salt);
-        await user.save();
-
-        return res.status(200).json({ message: "Password updated successfully" });
-    } catch (error) {
-        console.error("Error in updatePassword:", error);
-        return res.status(500).json({ message: "Server error updating password." });
-    }
+  try {
+    const { currentPassword, newPassword, confirmPassword } = req.body || {};
+    if (typeof currentPassword !== "string" || typeof newPassword !== "string" || typeof confirmPassword !== "string") return res.status(400).json({ message: "Please fill in all password fields." });
+    if (newPassword.length < 8 || newPassword.length > 72 || Buffer.byteLength(newPassword, "utf8") > 72) return res.status(400).json({ message: "New password must contain between 8 and 72 UTF-8 bytes." });
+    if (newPassword !== confirmPassword) return res.status(400).json({ message: "New password and confirm password do not match." });
+    const user = await User.findById(req.userId).select("+password");
+    if (!user) return res.status(404).json({ message: "User account not found." });
+    if (user.authProvider !== "email") return res.status(400).json({ message: "Password change is not available for this sign-in method." });
+    if (!(await bcrypt.compare(currentPassword, user.password))) return res.status(400).json({ message: "Current password is incorrect." });
+    user.password = await bcrypt.hash(newPassword, 12);
+    await user.save();
+    return res.json({ message: "Password updated successfully." });
+  } catch (error) {
+    console.error("[updatePassword]", error.message);
+    return res.status(500).json({ message: "Password could not be updated." });
+  }
 };
 
-// @desc    Delete user account and all associated data
-// @route   DELETE /api/users/me
-// @access  Private
 const deleteAccount = async (req, res) => {
-    try {
-        const userId = req.userId;
-        const targetEmail = req.body?.email || req.query?.email;
-
-        let deletedUser = null;
-
-        if (userId && mongoose.Types.ObjectId.isValid(userId)) {
-            deletedUser = await User.findByIdAndDelete(userId);
-        }
-
-        if (!deletedUser && targetEmail) {
-            deletedUser = await User.findOneAndDelete({ email: targetEmail.toLowerCase().trim() });
-        }
-
-        if (deletedUser) {
-            const targetId = deletedUser._id;
-
-            // Delete sessions and questions associated with this user
-            const userSessions = await Session.find({ userId: targetId }).select("_id");
-            const sessionIds = userSessions.map(s => s._id);
-
-            if (sessionIds.length > 0) {
-                await Question.deleteMany({ sessionId: { $in: sessionIds } });
-            }
-            await Session.deleteMany({ userId: targetId });
-
-            console.log(`✔ [ACCOUNT PERMANENTLY DELETED FROM MONGODB] ID: ${targetId} | Email: ${deletedUser.email}`);
-            return res.status(200).json({
-                success: true,
-                message: "Account and associated data deleted permanently from database."
-            });
-        }
-
-        return res.status(404).json({
-            message: "User account not found in database."
-        });
-    } catch (error) {
-        console.error("Error in deleteAccount:", error);
-        return res.status(500).json({ message: "Server error deleting account from database." });
-    }
+  try {
+    const user = await User.findById(req.userId).select("_id");
+    if (!user) return res.status(404).json({ message: "User account not found." });
+    const sessions = await Session.find({ userId: user._id }).select("_id");
+    const sessionIds = sessions.map((session) => session._id);
+    if (sessionIds.length) await Question.deleteMany({ sessionId: { $in: sessionIds } });
+    await Session.deleteMany({ userId: user._id });
+    await User.deleteOne({ _id: user._id });
+    return res.json({ success: true, message: "Account and associated interview data deleted." });
+  } catch (error) {
+    console.error("[deleteAccount]", error.message);
+    return res.status(500).json({ message: "Account could not be deleted. Please try again." });
+  }
 };
 
-module.exports = {
-    getUserSettings,
-    updateUserSettings,
-    updatePassword,
-    deleteAccount
-};
+module.exports = { getUserSettings, updateUserSettings, updatePassword, deleteAccount };
