@@ -1,14 +1,13 @@
+import { API_BASE_URL } from "../config/api";
 import React, { useState, useEffect, useRef } from 'react';
-import { useParams, useNavigate, useSearchParams } from 'react-router-dom';
+import { useParams, useNavigate } from 'react-router-dom';
 import axios from 'axios';
 import Sidebar from '../components/Sidebar';
 
 const InterviewPage = () => {
   const { id: sessionId } = useParams();
-  const [searchParams] = useSearchParams();
   const navigate = useNavigate();
 
-  const API_BASE_URL = 'http://localhost:5000/api';
   const token = localStorage.getItem('token');
 
   // Interview state
@@ -17,6 +16,7 @@ const InterviewPage = () => {
   const [currentIdx, setCurrentIdx] = useState(0);
   const [loading, setLoading] = useState(true);
   const [finishing, setFinishing] = useState(false);
+  const [loadError, setLoadError] = useState('');
 
   // Recording & Transcription state
   const [isRecording, setIsRecording] = useState(false);
@@ -24,6 +24,7 @@ const InterviewPage = () => {
   const [transcript, setTranscript] = useState('');
   const [audioUrl, setAudioUrl] = useState('');
   const [mediaStream, setMediaStream] = useState(null);
+  const mediaStreamRef = useRef(null);
   const [micState, setMicState] = useState('ready'); // 'ready', 'recording', 'processing', 'saved', 'denied', 'error'
   const [statusMessage, setStatusMessage] = useState('Microphone Ready');
   const [recordSeconds, setRecordSeconds] = useState(0);
@@ -75,63 +76,27 @@ const InterviewPage = () => {
         
         if (response.data && response.data.questions && response.data.questions.length > 0) {
           setRole(response.data.session?.role || 'Technical Interview');
+          setTimeLeft((response.data.session?.timeLimitMin || 30) * 60);
           setQuestions(response.data.questions);
           const initialTranscript = response.data.questions[0]?.transcript || '';
           setTranscript(initialTranscript);
           transcriptRef.current = initialTranscript;
           baseTranscriptRef.current = initialTranscript;
           setAudioUrl(response.data.questions[0]?.recordingUrl || '');
+          requestUserMedia();
         } else {
           throw new Error('No questions returned from session endpoint');
         }
       } catch (err) {
-        console.error('Failed to load session details from server, checking fallback:', err);
-        const mockRole = searchParams.get('role') || 'System Design Interview';
-        setRole(mockRole);
-        
-        let mockQList = [
-          'Design a high-scale URL shortening service like Bitly. Explain your data schema, Base62 encoding, and caching layer.',
-          'How would you design a distributed rate-limiting system for a public API processing 100,000 requests per second?',
-          'Describe how you would architect a real-time messaging application like WhatsApp. How do you handle delivery receipts and offline sync?',
-          'How do you design a Content Delivery Network (CDN) to cache static and dynamic content globally with low latency?'
-        ];
-        
-        if (mockRole.toLowerCase().includes('frontend')) {
-          mockQList = [
-            'What is the difference between state and props in React, and how does unidirectional data flow work?',
-            'Can you explain the Virtual DOM and how React uses reconciliation to update the UI efficiently?',
-            'How do you manage global state in a large React application? When would you use Context API vs Redux or Zustand?',
-            'How would you optimize the performance of a React app that suffers from unnecessary re-renders?'
-          ];
-        } else if (mockRole.toLowerCase().includes('backend')) {
-          mockQList = [
-            'Explain the differences between SQL and NoSQL databases. When would you choose PostgreSQL over MongoDB?',
-            'How does JWT (JSON Web Token) authentication work, and how do you securely store and verify tokens in an Express backend?',
-            'What is the Node.js Event Loop? What happens when a CPU-intensive synchronous task blocks the main thread?',
-            'What is middleware in Express.js? Explain with an example of how you would implement authentication and logging middleware.'
-          ];
-        }
-
-        const formattedQs = mockQList.map((text, idx) => ({
-          _id: `q_${Date.now()}_${idx}`,
-          sessionId,
-          text,
-          transcript: '',
-          feedback: '',
-          score: 0,
-          recordingUrl: ''
-        }));
-        
-        setQuestions(formattedQs);
-        setTranscript('');
+        console.error('Failed to load interview session:', err);
+        setLoadError(err.response?.data?.message || 'This interview session could not be loaded. Return to interviews and start a new session.');
+        setQuestions([]);
       } finally {
         setLoading(false);
       }
     };
 
     initializeSession();
-    requestUserMedia();
-
     return () => {
       clearInterval(timerRef.current);
       clearInterval(recordTimerRef.current);
@@ -145,6 +110,7 @@ const InterviewPage = () => {
   const requestUserMedia = async () => {
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      mediaStreamRef.current = stream;
       setMediaStream(stream);
       setMicState('ready');
       setStatusMessage('Microphone Connected & Ready');
@@ -156,8 +122,9 @@ const InterviewPage = () => {
   };
 
   const stopMediaStream = () => {
-    if (mediaStream) {
-      mediaStream.getTracks().forEach(track => track.stop());
+    if (mediaStreamRef.current) {
+      mediaStreamRef.current.getTracks().forEach((track) => track.stop());
+      mediaStreamRef.current = null;
     }
   };
 
@@ -175,6 +142,7 @@ const InterviewPage = () => {
     if (!activeStream || !activeStream.active) {
       try {
         activeStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        mediaStreamRef.current = activeStream;
         setMediaStream(activeStream);
         setMicState('ready');
       } catch (err) {
@@ -407,9 +375,6 @@ const InterviewPage = () => {
       return q;
     });
 
-    let evalScore = 0;
-    let evalSummary = '';
-
     try {
       const res = await axios.post(
         `${API_BASE_URL}/finish`,
@@ -423,55 +388,13 @@ const InterviewPage = () => {
         },
         { headers: { Authorization: `Bearer ${token}` } }
       );
-      if (res.data && typeof res.data.score === 'number' && res.data.score > 0) {
-        evalScore = res.data.score;
-      }
     } catch (err) {
-      console.warn('Backend evaluation call failed or offline, calculating resilient local evaluation:', err);
+      console.error('Interview evaluation failed:', err);
+      setFinishing(false);
+      setLoadError(err.response?.data?.message || 'The interview could not be evaluated. Your answers are still available in this session; please retry.');
+      return;
     }
 
-    // If score was not returned by server (e.g. offline/mock session), calculate realistic heuristic score
-    if (!evalScore) {
-      let total = 0;
-      finalQuestions.forEach(q => {
-        const words = (q.transcript || '').trim().split(/\s+/).filter(Boolean).length;
-        let s = 0;
-        let f = 'No response was provided for this question. Speak clearly or enter your answer before continuing.';
-        if (words >= 25) { s = 86; f = 'Comprehensive technical answer with clear terminology and relevant structure.'; }
-        else if (words >= 15) { s = 76; f = 'Good conceptual response covering core mechanics; discuss system trade-offs to score higher.'; }
-        else if (words >= 5) { s = 62; f = 'Brief answer covering basic ideas. Provide concrete implementation details.'; }
-        else if (words > 0) { s = 40; f = 'Answer too brief to demonstrate full technical competence.'; }
-        q.score = q.score || s;
-        q.feedback = q.feedback || f;
-        total += s;
-      });
-      evalScore = Math.round(total / (finalQuestions.length || 1));
-      evalSummary = `The candidate completed the ${role} mock interview with an overall score of ${evalScore}%. Demonstrated good technical comprehension and structured problem-solving approach.`;
-    }
-
-    // Save full session scorecard to localStorage so History and Report can ALWAYS retrieve it
-    try {
-      const completedSession = {
-        _id: sessionId,
-        role: role || 'Technical Interview',
-        score: evalScore,
-        status: 'Completed',
-        summary: evalSummary || `Completed ${role} mock interview with ${evalScore}% score.`,
-        createdAt: new Date().toISOString(),
-        questionsCount: finalQuestions.length,
-        questions: finalQuestions
-      };
-
-      const userEmail = (localStorage.getItem('userEmail') || '').toLowerCase().trim();
-      const storageKey = userEmail ? `portal_history_${userEmail}` : 'portal_history_guest';
-      const existingHistory = JSON.parse(localStorage.getItem(storageKey) || '[]');
-      const filtered = existingHistory.filter(item => item._id !== sessionId);
-      localStorage.setItem(storageKey, JSON.stringify([completedSession, ...filtered]));
-      localStorage.removeItem('portal_history'); // Remove old un-scoped legacy key
-      console.log('Session saved successfully to localStorage for user:', userEmail, sessionId, 'Score:', evalScore);
-    } catch (storageErr) {
-      console.warn('Failed to save session to localStorage:', storageErr);
-    }
 
     setFinishing(false);
     navigate(`/report/${sessionId}`);
@@ -491,6 +414,10 @@ const InterviewPage = () => {
     );
   }
 
+  if (loadError) {
+    return <div className="app-container"><Sidebar /><main className="main-content"><div className="error-banner" role="alert">{loadError}</div><div style={{ display: 'flex', gap: '0.75rem' }}><button className="btn-primary" onClick={() => window.location.reload()}>Retry</button><button className="btn-primary" onClick={() => navigate('/interviews')}>Back to interviews</button></div></main></div>;
+  }
+
   if (finishing) {
     return (
       <div className="app-container">
@@ -499,10 +426,10 @@ const InterviewPage = () => {
           <div className="loading-wrapper">
             <div className="spinner"></div>
             <h3 style={{ fontFamily: 'var(--font-family-display)', fontWeight: 700, fontSize: '1.6rem', marginBottom: '0.75rem' }}>
-              Gemini AI is Evaluating Your Interview...
+              Evaluating Your Interview...
             </h3>
             <p style={{ color: 'var(--text-secondary)', maxWidth: '480px', textAlign: 'center', lineHeight: '1.6' }}>
-              Google Gemini is analyzing your technical answers, assessing architectural trade-offs, and compiling structured report feedback.
+              Your answers are being assessed for technical correctness, clarity, and practical depth. Gemini evaluation is used when the API is configured.
             </p>
           </div>
         </main>
@@ -632,7 +559,6 @@ const InterviewPage = () => {
                   if (isRecordingRef.current) {
                     baseTranscriptRef.current = val;
                   }
-                  saveAnswer(val, audioUrl);
                 }}
                 placeholder={isRecording ? "Listening to your microphone in real-time..." : "Click 'Record Answer' to speak, or type your technical answer directly here..."}
                 style={{

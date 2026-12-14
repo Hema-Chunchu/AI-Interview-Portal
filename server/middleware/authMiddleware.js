@@ -2,34 +2,28 @@ const jwt = require("jsonwebtoken");
 const mongoose = require("mongoose");
 
 const authMiddleware = (req, res, next) => {
-    try {
-        const authHeader = req.headers.authorization;
+  const authHeader = req.headers.authorization || "";
+  const [scheme, token] = authHeader.split(" ");
+  if (scheme !== "Bearer" || !token) {
+    return res.status(401).json({ message: "Authentication is required." });
+  }
 
-        if (!authHeader || !authHeader.startsWith("Bearer ")) {
-            return res.status(401).json({
-                message: "No token provided"
-            });
-        }
+  const secret = process.env.JWT_SECRET;
+  if (!secret || secret.length < 32) {
+    console.error("JWT_SECRET is missing or too short; authentication is disabled.");
+    return res.status(503).json({ message: "Authentication is temporarily unavailable. Server configuration is incomplete." });
+  }
 
-        const token = authHeader.split(" ")[1];
-
-        // Support social login mock token
-        if (token === "mock_jwt_token_123456") {
-            req.userId = "60c72b2f9b1d8b0015f8e9a1";
-            return next();
-        }
-
-        const secret = process.env.JWT_SECRET || "ai_interview_portal_secret_key_2026";
-        const decoded = jwt.verify(token, secret);
-
-        req.userId = decoded.id;
-        next();
-
-    } catch (error) {
-        return res.status(401).json({
-            message: "Invalid or expired token"
-        });
+  try {
+    const decoded = jwt.verify(token, secret, { algorithms: ["HS256"] });
+    if (!decoded.id || !mongoose.Types.ObjectId.isValid(decoded.id)) {
+      return res.status(401).json({ message: "Invalid authentication token." });
     }
+    req.userId = decoded.id;
+    return next();
+  } catch (_error) {
+    return res.status(401).json({ message: "Your session is invalid or expired. Please sign in again." });
+  }
 };
 
 module.exports = authMiddleware;

@@ -1,182 +1,131 @@
-import React, { createContext, useContext, useState, useEffect } from 'react';
+import { API_BASE_URL } from "../config/api";
+import React, { createContext, useContext, useEffect, useMemo, useState } from "react";
 
-const AuthContext = createContext();
+const AuthContext = createContext(null);
 
 export const useAuth = () => {
   const context = useContext(AuthContext);
-  if (!context) {
-    throw new Error('useAuth must be used within an AuthProvider');
-  }
+  if (!context) throw new Error("useAuth must be used within an AuthProvider");
   return context;
 };
 
+const clearStoredSession = () => {
+  localStorage.removeItem("token");
+  localStorage.removeItem("userName");
+  localStorage.removeItem("userEmail");
+};
+
+const readStoredUser = () => {
+  const name = localStorage.getItem("userName");
+  const email = localStorage.getItem("userEmail");
+  return name && email ? { name, email } : null;
+};
+
+const parseResponse = async (response) => {
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.message || `Request failed (${response.status}).`);
+  return data;
+};
+
 export const AuthProvider = ({ children }) => {
-  const [user, setUser] = useState(() => {
-    const savedName = localStorage.getItem('userName');
-    const savedEmail = localStorage.getItem('userEmail');
-    return savedName && savedEmail ? { name: savedName, email: savedEmail } : null;
-  });
-  const [token, setToken] = useState(() => localStorage.getItem('token') || null);
+  const [user, setUser] = useState(readStoredUser);
+  const [token, setToken] = useState(() => localStorage.getItem("token"));
   const [loading, setLoading] = useState(true);
-  const API_BASE_URL = 'http://localhost:5000/api';
+  const [authError, setAuthError] = useState("");
 
   useEffect(() => {
-    const fetchUser = async () => {
+    let active = true;
+    const verifySession = async () => {
       if (!token) {
-        setLoading(false);
+        if (active) { setUser(null); setLoading(false); setAuthError(""); }
         return;
       }
-
+      setLoading(true);
       try {
         const response = await fetch(`${API_BASE_URL}/auth/me`, {
-          headers: {
-            'Authorization': `Bearer ${token}`
-          }
+          headers: { Authorization: `Bearer ${token}` }
         });
-
-        if (response.ok) {
-          const data = await response.json();
+        const data = await parseResponse(response);
+        if (!data.user?.email) throw new Error("The server returned an invalid user profile.");
+        if (active) {
           setUser(data.user);
-          localStorage.setItem('userName', data.user.name);
-          localStorage.setItem('userEmail', data.user.email);
-        } else {
-          // Token expired or invalid
-          logout();
+          localStorage.setItem("userName", data.user.name || "");
+          localStorage.setItem("userEmail", data.user.email);
+          setAuthError("");
         }
       } catch (error) {
-        console.error('Error verifying auth token:', error);
+        if (!active) return;
+        if (/invalid|expired|not found|authentication is required/i.test(error.message)) {
+          clearStoredSession();
+          setToken(null);
+          setUser(null);
+        } else {
+          setAuthError("We couldn't verify your session because the server is unavailable. Check the backend and retry.");
+        }
       } finally {
-        setLoading(false);
+        if (active) setLoading(false);
       }
     };
-
-    fetchUser();
+    verifySession();
+    return () => { active = false; };
   }, [token]);
 
-  const login = async (email, password) => {
+  const saveSession = (data) => {
+    if (!data?.token || !data?.user?.email) throw new Error("The server returned an incomplete sign-in response.");
+    localStorage.setItem("token", data.token);
+    localStorage.setItem("userName", data.user.name || "");
+    localStorage.setItem("userEmail", data.user.email);
+    setUser(data.user);
+    setAuthError("");
+    setToken(data.token);
+  };
+
+  const authenticate = async (endpoint, payload) => {
     try {
-      const response = await fetch(`${API_BASE_URL}/auth/login`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email, password })
+      const response = await fetch(`${API_BASE_URL}/auth/${endpoint}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
       });
-
-      const data = await response.json();
-
-      if (!response.ok) {
-        throw new Error(data.message || 'Authentication failed');
-      }
-
-      localStorage.setItem('token', data.token);
-      localStorage.setItem('userName', data.user.name);
-      localStorage.setItem('userEmail', data.user.email);
-
-      setToken(data.token);
-      setUser(data.user);
-
+      const data = await parseResponse(response);
+      saveSession(data);
       return { success: true, data };
-    } catch (err) {
-      const message = err.message === 'Failed to fetch' || err.name === 'TypeError'
-        ? 'Cannot connect to server. Please make sure the backend is running on port 5000 (cd server && node server.js).'
-        : err.message;
+    } catch (error) {
+      const message = error instanceof TypeError
+        ? "Cannot connect to the server. Start the backend and check VITE_API_BASE_URL."
+        : error.message;
       return { success: false, message };
     }
   };
 
-  const register = async (name, email, password, confirmPassword) => {
-    try {
-      const response = await fetch(`${API_BASE_URL}/auth/register`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name, email, password, confirmPassword })
-      });
+  const login = (email, password) => authenticate("login", {
+    email: String(email || "").trim().toLowerCase(), password
+  });
 
-      const data = await response.json();
+  const register = (name, email, password, confirmPassword) => authenticate("register", {
+    name: String(name || "").trim(),
+    email: String(email || "").trim().toLowerCase(),
+    password,
+    confirmPassword
+  });
 
-      if (!response.ok) {
-        throw new Error(data.message || 'Registration failed');
-      }
-
-      localStorage.setItem('token', data.token);
-      localStorage.setItem('userName', data.user.name);
-      localStorage.setItem('userEmail', data.user.email);
-
-      setToken(data.token);
-      setUser(data.user);
-
-      return { success: true, data };
-    } catch (err) {
-      const message = err.message === 'Failed to fetch' || err.name === 'TypeError'
-        ? 'Cannot connect to server. Please make sure the backend is running on port 5000 (cd server && node server.js).'
-        : err.message;
-      return { success: false, message };
-    }
-  };
-
-  const loginWithSocial = async (userData = {}) => {
-    try {
-      const response = await fetch(`${API_BASE_URL}/auth/social`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          name: userData.name || 'Candidate',
-          email: userData.email || 'candidate@example.com',
-          provider: userData.provider || 'google'
-        })
-      });
-
-      const data = await response.json();
-
-      if (!response.ok) {
-        throw new Error(data.message || 'Social authentication failed');
-      }
-
-      localStorage.setItem('token', data.token);
-      localStorage.setItem('userName', data.user.name);
-      localStorage.setItem('userEmail', data.user.email);
-
-      setToken(data.token);
-      setUser(data.user);
-
-      return { success: true, data };
-    } catch (err) {
-      console.warn('Backend social auth error, using fallback:', err.message);
-      const fallbackToken = `mock_jwt_token_123456`;
-      const fallbackUser = {
-        name: userData.name || 'Candidate',
-        email: userData.email || 'candidate@example.com'
-      };
-
-      localStorage.setItem('token', fallbackToken);
-      localStorage.setItem('userName', fallbackUser.name);
-      localStorage.setItem('userEmail', fallbackUser.email);
-
-      setToken(fallbackToken);
-      setUser(fallbackUser);
-
-      return { success: true, data: { user: fallbackUser, token: fallbackToken } };
-    }
-  };
+  const loginWithSocial = async () => ({
+    success: false,
+    message: "Social sign-in is not configured. Please use email and password."
+  });
 
   const logout = () => {
-    localStorage.removeItem('token');
-    localStorage.removeItem('userName');
-    localStorage.removeItem('userEmail');
-    localStorage.removeItem('portal_history');
+    clearStoredSession();
     setToken(null);
     setUser(null);
+    setAuthError("");
   };
 
-  const value = {
-    user,
-    token,
-    loading,
-    isAuthenticated: !!token,
-    login,
-    register,
-    loginWithSocial,
-    logout
-  };
+  const value = useMemo(() => ({
+    user, token, loading, authError,
+    isAuthenticated: Boolean(token && user),
+    login, register, loginWithSocial, logout
+  }), [user, token, loading, authError]);
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 };

@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useLocation } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 
 const LoginPage = () => {
@@ -11,8 +11,9 @@ const LoginPage = () => {
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
 
-  const { login, register, loginWithSocial } = useAuth();
+  const { login, register } = useAuth();
   const navigate = useNavigate();
+  const location = useLocation();
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -29,14 +30,14 @@ const LoginPage = () => {
       return;
     }
 
-    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
     if (!emailRegex.test(email.trim())) {
       setError('Please provide a valid email address.');
       return;
     }
 
-    if (password.length < 6) {
-      setError('Password must be at least 6 characters long.');
+    if (isSignUp && (password.length < 8 || password.length > 72)) {
+      setError('Password must contain between 8 and 72 characters.');
       return;
     }
 
@@ -57,40 +58,16 @@ const LoginPage = () => {
     setLoading(false);
 
     if (result.success) {
-      navigate('/interviews');
+      const requestedPath = location.state?.from?.pathname;
+      const safePath = requestedPath && requestedPath.startsWith('/') && !requestedPath.startsWith('//') ? requestedPath : '/interviews';
+      navigate(safePath, { replace: true });
     } else {
       setError(result.message || 'Authentication failed. Please check your credentials.');
     }
   };
 
-  const handleSocialMock = async (platform) => {
-    let candidateName = name.trim();
-    let candidateEmail = email.trim();
-
-    if (!candidateName) {
-      const enteredName = prompt(`Enter your Full Name for ${platform} sign-in:`, "");
-      candidateName = (enteredName && enteredName.trim()) ? enteredName.trim() : `${platform} User`;
-    }
-
-    if (!candidateEmail) {
-      const defaultEmail = candidateName ? `${candidateName.toLowerCase().replace(/\s+/g, '.')}` : 'user';
-      const enteredEmail = prompt(`Enter your Email address:`, `${defaultEmail}@${platform.toLowerCase()}.com`);
-      candidateEmail = (enteredEmail && enteredEmail.trim()) ? enteredEmail.trim() : `${defaultEmail}@${platform.toLowerCase()}.com`;
-    }
-
-    setLoading(true);
-    const result = await loginWithSocial({
-      name: candidateName,
-      email: candidateEmail,
-      provider: platform.toLowerCase()
-    });
-    setLoading(false);
-
-    if (result.success) {
-      navigate('/interviews');
-    } else {
-      setError(result.message || 'Social authentication failed.');
-    }
+  const handleSocialUnavailable = (platform) => {
+    setError(`${platform} sign-in is not configured yet. Please use your email and password.`);
   };
 
   return (
@@ -152,7 +129,7 @@ const LoginPage = () => {
           {error && <div className="error-banner">{error}</div>}
 
           <div className="social-login-group">
-            <button className="btn-social" onClick={() => handleSocialMock('Google')}>
+            <button className="btn-social" type="button" onClick={() => handleSocialUnavailable('Google')}>
               <svg className="social-logo" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
                 <path d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" fill="#4285F4"/>
                 <path d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z" fill="#34A853"/>
@@ -161,7 +138,7 @@ const LoginPage = () => {
               </svg>
               Continue with Google
             </button>
-            <button className="btn-social" onClick={() => handleSocialMock('LinkedIn')}>
+            <button className="btn-social" type="button" onClick={() => handleSocialUnavailable('LinkedIn')}>
               <svg className="social-logo" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg" fill="#0077b5">
                 <path d="M19 0h-14c-2.761 0-5 2.239-5 5v14c0 2.761 2.239 5 5 5h14c2.762 0 5-2.239 5-5v-14c0-2.761-2.238-5-5-5zm-11 19h-3v-11h3v11zm-1.5-12.268c-.966 0-1.75-.779-1.75-1.75s.784-1.75 1.75-1.75 1.75.779 1.75 1.75-.784 1.75-1.75 1.75zm13.5 12.268h-3v-5.604c0-3.368-4-3.113-4 0v5.604h-3v-11h3v1.765c1.396-2.586 7-2.777 7 2.476v6.759z"/>
               </svg>
@@ -194,6 +171,8 @@ const LoginPage = () => {
                 id="email" 
                 className="input-field" 
                 placeholder="email@example.com" 
+                autoComplete="email"
+                maxLength={254}
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 required
@@ -229,7 +208,7 @@ const LoginPage = () => {
             )}
 
             {!isSignUp && (
-              <a href="#forgot" className="forgot-password" onClick={(e) => {e.preventDefault(); alert('Mock password reset requested.');}}>
+              <a href="#forgot" className="forgot-password" onClick={(e) => {e.preventDefault(); setError('Password reset is not available yet. Please contact the administrator.');}}>
                 Forgot password?
               </a>
             )}
