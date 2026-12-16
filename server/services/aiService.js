@@ -7,7 +7,7 @@ try {
 }
 
 // Order models with known working, responsive models first
-const getModels = () => (process.env.GEMINI_MODEL || "gemini-3.5-flash-lite").split(",").map((model) => model.trim()).filter(Boolean);
+const MODELS = (process.env.GEMINI_MODEL || "gemini-2.5-flash").split(",").map((model) => model.trim()).filter(Boolean);
 
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 

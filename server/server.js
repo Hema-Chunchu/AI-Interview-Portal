@@ -1,15 +1,7 @@
-const fs = require("fs");
-const path = require("path");
-const dotenv = require("dotenv");
-
-const serverEnvPath = path.resolve(__dirname, ".env");
-const rootEnvPath = path.resolve(__dirname, "..", ".env");
-dotenv.config({ path: fs.existsSync(serverEnvPath) ? serverEnvPath : rootEnvPath });
-
 const express = require("express");
 const cors = require("cors");
 const mongoose = require("mongoose");
-
+const dotenv = require("dotenv");
 const connectDB = require("./config/db");
 const authRoutes = require("./routes/authRoutes");
 const userRoutes = require("./routes/userRoutes");
@@ -19,7 +11,7 @@ const Question = require("./models/Question");
 const { interviewQuestions, getRandomQuestions } = require("./data/interviewQuestions");
 const { evaluateAnswer, generateSessionSummary } = require("./services/aiService");
 
-
+dotenv.config();
 const app = express();
 app.disable("x-powered-by");
 
